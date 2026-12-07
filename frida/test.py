@@ -83,7 +83,8 @@ def main() -> int:
         record("Frida device connected: " + device.name)
         record("Host Frida version: " + frida.__version__)
 
-        run(["adb", "install", "-r", "out/original.apk"], timeout=90)
+        run(["adb", "uninstall", PKG], check=False)
+        run(["adb", "install", "out/original.apk"], timeout=90)
         run(["adb", "shell", "am", "force-stop", PKG], check=False)
         pid = device.spawn([PKG])
         record(f"Spawned original OWASP APK pid={pid}")
