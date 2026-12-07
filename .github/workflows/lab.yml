@@ -121,7 +121,6 @@ jobs:
           curl -fsSL -o /tmp/frida-server.xz \
             https://github.com/frida/frida/releases/download/17.31.0/frida-server-17.31.0-android-x86_64.xz
           xz -d -f /tmp/frida-server.xz
-          mv /tmp/frida-server /tmp/frida-server 2>/dev/null || true
           chmod 755 /tmp/frida-server
           frida --version
           ls -lh /tmp/frida-server
