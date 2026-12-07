@@ -1,0 +1,123 @@
+name: crackme-lab
+
+# Training patch + dynamic test for OWASP UnCrackable Level 2.
+# Free to run: public repo, so Actions minutes are not billed.
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  patch-build-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Tooling
+        run: |
+          set -euo pipefail
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | sdkmanager --install "build-tools;34.0.0" "platform-tools" > /dev/null
+          curl -sSL -o apktool.jar \
+            https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar
+          java -jar apktool.jar --version
+
+      - name: Verify, patch, rebuild, sign
+        run: |
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          mkdir -p out evidence
+
+          echo "== 0. pristine APK =="
+          echo "0e154f2acb99c88795849117ea178ad2d63cf1b608525b21973cd498e9a5d1a0  UnCrackable-Level2.apk" \
+            | sha256sum -c -
+          cp UnCrackable-Level2.apk out/original.apk
+
+          echo "== 1. decode (no resources, smali only) =="
+          java -jar apktool.jar d -r -f UnCrackable-Level2.apk -o work > /dev/null
+
+          echo "== 2. stub the Java-side checks =="
+          python3 patch.py smali work
+
+          echo "== 3. rebuild =="
+          java -jar apktool.jar b work -o out/dex-only-unsigned.apk > /dev/null
+          "$BT/zipalign" -p -f 4 out/dex-only-unsigned.apk out/dex-only-aligned.apk
+
+          echo "== 4. sign the dex-only control build =="
+          keytool -genkeypair -keystore lab.keystore -storepass androidlab -keypass androidlab \
+            -alias lab -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=crackme-lab" 2>/dev/null
+          "$BT/apksigner" sign --ks lab.keystore --ks-pass pass:androidlab \
+            --key-pass pass:androidlab --out out/dex-only.apk out/dex-only-aligned.apk
+          "$BT/apksigner" verify --print-certs out/dex-only.apk | head -3
+
+          echo "== 5. native patch on top, then sign =="
+          python3 patch.py native out/dex-only.apk out/patched-unsigned.apk
+          "$BT/zipalign" -p -f 4 out/patched-unsigned.apk out/patched-aligned.apk
+          "$BT/apksigner" sign --ks lab.keystore --ks-pass pass:androidlab \
+            --key-pass pass:androidlab --out out/patched.apk out/patched-aligned.apk
+          "$BT/apksigner" verify out/patched.apk && echo "patched.apk signature OK"
+
+          echo "== 6. exactly what changed =="
+          python3 - <<'PY' | tee evidence/diff.txt
+          import hashlib, zipfile
+          a, b = 'UnCrackable-Level2.apk', 'out/patched.apk'
+          za, zb = zipfile.ZipFile(a), zipfile.ZipFile(b)
+          nb = set(zb.namelist())
+          print("original:", a, hashlib.sha256(open(a, 'rb').read()).hexdigest())
+          print("patched :", b, hashlib.sha256(open(b, 'rb').read()).hexdigest())
+          print()
+          for name in [i.filename for i in za.infolist()]:
+              da = za.read(name)
+              if name not in nb:
+                  print(f"{name}: MISSING in patched build")
+                  continue
+              db = zb.read(name)
+              if da == db:
+                  continue
+              if len(da) != len(db):
+                  print(f"{name}: size {len(da)} -> {len(db)} (rebuilt)")
+                  continue
+              diffs = [i for i in range(len(da)) if da[i] != db[i]]
+              if name.endswith('.so'):
+                  print(f"{name}: {len(diffs)} byte(s) changed")
+                  for i in diffs:
+                      print(f"    {i:#06x}: {da[i]:02x} -> {db[i]:02x}")
+              else:
+                  print(f"{name}: {len(diffs)} bytes differ (recompiled from the patched smali)")
+          PY
+          sha256sum out/*.apk | tee evidence/apk-hashes.txt
+
+      - name: Emulator test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          disable-linux-hw-accel: false
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: python3 drive.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence
+          path: evidence/
+          if-no-files-found: warn
