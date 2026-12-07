@@ -34,8 +34,14 @@ jobs:
       - name: Tooling
         run: |
           set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
           echo "ANDROID_HOME=$ANDROID_HOME"
-          yes | sdkmanager --install "build-tools;34.0.0" "platform-tools" > /dev/null
+          if command -v sdkmanager > /dev/null; then
+            yes | sdkmanager --install "build-tools;34.0.0" "platform-tools" > /dev/null || true
+          else
+            echo "sdkmanager not on PATH; using the preinstalled build-tools"
+          fi
+          ls "$ANDROID_HOME/build-tools"
           curl -sSL -o apktool.jar \
             https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar
           java -jar apktool.jar --version
@@ -44,6 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "build-tools: $BT"
           mkdir -p out evidence
 
           echo "== 0. pristine APK =="
@@ -66,7 +73,7 @@ jobs:
             -alias lab -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=crackme-lab" 2>/dev/null
           "$BT/apksigner" sign --ks lab.keystore --ks-pass pass:androidlab \
             --key-pass pass:androidlab --out out/dex-only.apk out/dex-only-aligned.apk
-          "$BT/apksigner" verify --print-certs out/dex-only.apk | head -3
+          "$BT/apksigner" verify --print-certs out/dex-only.apk | sed -n '1,3p'
 
           echo "== 5. native patch on top, then sign =="
           python3 patch.py native out/dex-only.apk out/patched-unsigned.apk
