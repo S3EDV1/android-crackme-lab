@@ -33,9 +33,12 @@ EVIDENCE = Path("evidence")
 EVIDENCE.mkdir(exist_ok=True)
 LOG = EVIDENCE / "frida-runtime.txt"
 
-# 23 characters, recovered statically in FINDINGS.md and confirmed at runtime by
-# the strncmp hook. The app is not modified; this is the value a user would type.
-SECRET = "Thanks%sf%mall%sthe%sfish"
+# 23 characters, recovered statically in FINDINGS.md. `%s` is adb's escape for a
+# space in `input text`, so this types "Thanks for all the fish". The APK is not
+# modified; this is the value a user would type.
+SECRET = "Thanks%sfor%sall%sthe%sfish"
+SECRET_PLAIN = SECRET.replace("%s", " ")
+assert len(SECRET_PLAIN) == 23, f"secret must be 23 characters, got {len(SECRET_PLAIN)}: {SECRET_PLAIN!r}"
 
 LINES: list[str] = []
 MESSAGES: list[dict] = []
@@ -221,20 +224,21 @@ def main() -> int:
     # ---------------------------------------------------------------- runtime data
     boot = payload_of("bootstrap")
     java = payload_of("java")
-    exports = boot.get("libfooExports") or []
-    if boot and java and java.get("available"):
+    libfoo = java.get("libfoo") or {}
+    exports = libfoo.get("exports") or []
+    if boot and java and java.get("available") and libfoo:
         stage(
             "runtime data",
             True,
-            "pid={} arch={} modules={} threads={} libfoo={} exports={} loadedClasses={} appClasses={}".format(
+            "pid={} arch={} modules={} threads={} loader={} libfoo={} exports={} loadedClasses={} appClasses={}".format(
                 boot.get("pid"), boot.get("arch"), boot.get("moduleCount"), boot.get("threadCount"),
-                (boot.get("libfoo") or {}).get("base"), len(exports),
+                java.get("classLoader"), libfoo.get("base"), len(exports),
                 java.get("classCount"), len(java.get("appClasses") or []),
             ),
         )
     else:
         ok = False
-        stage("runtime data", False, f"bootstrap={'ok' if boot else 'missing'} java={java.get('available')}")
+        stage("runtime data", False, f"bootstrap={'ok' if boot else 'missing'} java={java.get('available')} libfoo={'ok' if libfoo else 'missing'}")
 
     # ---------------------------------------------------------------- app check
     record("the app has been running under the agent since the resume above")
@@ -250,6 +254,7 @@ def main() -> int:
         stage("app check", False, "no input field: " + visible)
     else:
         edit = find_center(nodes, "android.widget.EditText")
+        record(f"typing {SECRET_PLAIN!r} ({len(SECRET_PLAIN)} chars)")
         run(["adb", "shell", "input", "tap", str(edit[0]), str(edit[1])])
         time.sleep(1)
         run(["adb", "shell", "input", "text", SECRET])

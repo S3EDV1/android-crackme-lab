@@ -13,9 +13,11 @@
 import Java from 'frida-java-bridge';
 
 const APP_CLASS_PREFIX = 'sg.vantagepoint';
-// `g_initialized` byte that MainActivity.init() sets and CodeCheck.bar() requires.
-// Offsets verified from the shipped libfoo.so (see FINDINGS.md §4).
-const INIT_FLAG_OFFSET = { x86_64: 0x400c, arm64: 0x1300c };
+// `g_initialized` byte that MainActivity.init() sets (movb $1, bss+4) and that
+// CodeCheck.bar() requires (cmpb $1, bss+4). Verified in the shipped libfoo.so:
+// x86_64 .bss at 0x4008 -> 0x400c; arm64 .bss at 0x13000 -> 0x1300c.
+// Keys are Frida's Process.arch values.
+const INIT_FLAG_OFFSET = { x64: 0x400c, arm64: 0x1300c };
 
 let ready = false;
 
@@ -85,6 +87,20 @@ function javaFacts() {
     const loader = Java.classFactory.loader;
     return loader === null ? null : loader.toString();
   }, 'unreadable');
+  const lib = libfoo();
+  if (lib !== null) {
+    facts.libfoo = {
+      name: lib.name,
+      base: lib.base.toString(),
+      size: lib.size,
+      path: lib.path,
+      exports: safe(function () {
+        return Module.enumerateExports('libfoo.so').map(function (e) {
+          return { name: e.name, type: e.type, address: e.address.toString() };
+        });
+      }, [])
+    };
+  }
   const classes = safe(function () { return Java.enumerateLoadedClassesSync(); }, []);
   facts.classCount = classes.length;
   facts.appClasses = classes.filter(function (name) {
@@ -107,10 +123,26 @@ function setInitFlag() {
   note('g_initialized at libfoo.so+' + offset.toString(16) + ': ' + before + ' -> ' + after);
 }
 
-function hookStrncmp() {
-  const address = safe(function () { return Module.findExportByName('libfoo.so', 'strncmp'); }, null);
-  if (!address) {
-    note('libfoo.so strncmp import not resolved; comparison will not be observed');
+function hookStrncmp(attempt) {
+  // libfoo.so is loaded from MainActivity.onCreate, after this hook is installed,
+  // so the import is polled for instead of resolved once at install time.
+  const lib = libfoo();
+  let address = null;
+  if (lib !== null) {
+    const imports = safe(function () { return Module.enumerateImports('libfoo.so'); }, []);
+    for (const entry of imports) {
+      if (entry.name === 'strncmp' && entry.address !== null) {
+        address = entry.address;
+        break;
+      }
+    }
+  }
+  if (address === null) {
+    if (attempt < 60) {
+      setTimeout(function () { hookStrncmp(attempt + 1); }, 200);
+      return;
+    }
+    note('libfoo.so strncmp import not resolvable after 12s; the native compare will not be observed');
     return;
   }
   Interceptor.attach(address, {
@@ -128,7 +160,7 @@ function hookStrncmp() {
       }
     }
   });
-  note('libfoo.so strncmp import hooked at ' + address);
+  note('libfoo.so strncmp hooked at ' + address + ' (resolved ' + (attempt * 200) + 'ms after install)');
 }
 
 function install() {
@@ -180,7 +212,7 @@ function install() {
     return result;
   };
 
-  hookStrncmp();
+  hookStrncmp(0);
   note('hooks installed');
 }
 
