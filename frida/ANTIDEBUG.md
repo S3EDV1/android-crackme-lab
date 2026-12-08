@@ -75,6 +75,19 @@ fork returns a pid, the monitor waits on it, and the status it reads is 11. It
 does not prove the child would really segfault in a release build; the child is
 never created here.
 
+### Two pitfalls this exercise hit
+
+- Hooking `dlopen`/`android_dlopen_ext` to notice when `libfoo.so` loads breaks
+  the process: the linker attributes a load to the caller's library by return
+  address, and a call that arrives through an Interceptor trampoline is
+  attributed to `(unknown)`, so it loses the caller's namespace. In run
+  47985048404 that made libEGL's vendor driver load fail, which showed up far
+  away as `EGL_NOT_INITIALIZED` and a `SIGABRT` in RenderThread. The agent uses
+  `System.loadLibrary` instead.
+- `Interceptor.replace` needs the JS side to keep a reference to the
+  `NativeCallback`. Without one it can be collected and the replaced stub jumps
+  into freed memory.
+
 ## What a real detector would do differently
 
 - Compare with `WIFSTOPPED`/`WIFSIGNALED` macros instead of the raw status word,

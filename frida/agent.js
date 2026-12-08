@@ -265,47 +265,23 @@ function installAntiDebugHooks(baseOverride) {
   return true;
 }
 
-// The library's load base, derived from a dlopen handle: dlsym gives the JNI
-// entry point, whose vaddr is the fixed offset in LAYOUT. This does not depend
-// on Frida's module list having caught up with the load yet.
-function baseFromHandle(handle) {
-  const layout = LAYOUT[Process.arch];
-  if (layout === undefined || handle === null || handle.isNull()) {
-    return null;
-  }
-  const dlsymAddress = Module.getGlobalExportByName('dlsym');
-  const dlsym = new NativeFunction(dlsymAddress, 'pointer', ['pointer', 'pointer']);
-  const symbol = Memory.allocUtf8String('Java_sg_vantagepoint_uncrackable2_MainActivity_init');
-  const initAddress = dlsym(handle, symbol);
-  if (initAddress.isNull()) {
-    return null;
-  }
-  return initAddress.sub(layout.init);
-}
-
 function watchLibraryLoad() {
-  ['android_dlopen_ext', 'dlopen'].forEach(function (name) {
-    const address = safe(function () { return Module.getGlobalExportByName(name); }, null);
-    if (address === null) {
-      return;
-    }
-    Interceptor.attach(address, {
-      onEnter: function (args) {
-        this.path = safe(function () { return args[0].readCString(); }, null);
-      },
-      onLeave: function (retval) {
-        if (this.path !== null && this.path.indexOf('libfoo.so') !== -1) {
-          note('libfoo.so loaded through ' + name + ': ' + this.path);
-          const base = safe(function () { return baseFromHandle(retval); }, null);
-          if (base !== null) {
-            note('libfoo.so base from dlsym: ' + base);
-          }
-          safe(function () { installAntiDebugHooks(base); }, false);
-        }
-      }
-    });
-  });
-  // Safety net in case the library is mapped through a path the hooks above miss.
+  // Do not hook dlopen/android_dlopen_ext here. The dynamic linker attributes a
+  // load to the calling library by return address, and a call that arrives
+  // through an Interceptor trampoline is attributed to "(unknown)", which loses
+  // the caller's namespace. In run 47985048404 that made libEGL's vendor driver
+  // load fail (EGL_NOT_INITIALIZED -> RenderThread SIGABRT). System.loadLibrary
+  // is the Java-level equivalent and costs the linker nothing.
+  const System = Java.use('java.lang.System');
+  const loadLibrary = System.loadLibrary.overload('java.lang.String');
+  loadLibrary.implementation = function (name) {
+    const result = loadLibrary.call(this, name);
+    note('System.loadLibrary("' + name + '") returned');
+    safe(function () { installAntiDebugHooks(); }, false);
+    return result;
+  };
+
+  // Safety net for a library mapped through a path the hook above misses.
   let attempts = 0;
   const timer = setInterval(function () {
     attempts += 1;
