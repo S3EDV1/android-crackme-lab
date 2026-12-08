@@ -52,8 +52,15 @@ CI against a specific spawned process.
    - `CodeCheck.a(String)` - logs the input and the **real** native result
    - `libfoo.so!strncmp` - logs input and expected bytes for the 23-byte compare
 
-`test.py` waits for `ready` before resuming the process, so a "session
-connected" log line can never be mistaken for working hooks.
+`test.py` resumes the process right after loading the agent and then waits for
+`ready` before it touches the UI, recording how long the hooks took to install.
+The resume cannot be gated on `ready`: `Java.perform()` queues its callback
+until the bridge knows the app's class loader, and it learns that from
+`ActivityThread.getPackageInfo`, which only runs once the app starts. The bridge
+installs its hook for that call while the process is still suspended, so the
+hooks still land before `MainActivity.onCreate`. Gating the resume on the
+callback deadlocks the run, which is what happened in run
+[47981142362](https://github.com/S3EDV1/android-crackme-lab/actions/runs/47981142362).
 
 ## Running it
 

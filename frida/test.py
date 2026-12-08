@@ -199,15 +199,23 @@ def main() -> int:
     script = session.create_script(BUNDLE.read_text(encoding="utf-8"))
     script.on("message", on_message)
     script.load()
-    if not READY.wait(120):
+    # The Java bridge can only hand the agent the app's class loader once the app
+    # starts (ActivityThread.getPackageInfo), so the process has to run before
+    # the hooks can install. The bridge places that hook while the process is
+    # still suspended, so the hooks still land before MainActivity.onCreate.
+    started = time.time()
+    device.resume(pid)
+    record("original APK resumed under Frida")
+    if not READY.wait(90):
         ok = False
-        stage("script", False, "no ready or error signal from the agent within 120s")
+        stage("script", False, "no ready or error signal from the agent within 90s of resume")
     elif ERRORS:
         ok = False
         first = ERRORS[0]
         stage("script", False, "agent reported: " + str(first.get("message") or first.get("description")))
     else:
         lab_notes = [p for p in PAYLOADS if p.get("type") == "lab"]
+        record(f"  hooks ready {time.time() - started:.1f}s after resume")
         stage("script", True, f"bundle loaded, Java bridge imported, {len(lab_notes)} agent messages, hooks installed")
 
     # ---------------------------------------------------------------- runtime data
@@ -229,9 +237,8 @@ def main() -> int:
         stage("runtime data", False, f"bootstrap={'ok' if boot else 'missing'} java={java.get('available')}")
 
     # ---------------------------------------------------------------- app check
-    device.resume(pid)
-    record("original APK resumed under Frida")
-    time.sleep(6)
+    record("the app has been running under the agent since the resume above")
+    time.sleep(4)
     visible, nodes = dump_ui()
     record("launch UI: " + visible)
     screenshot("frida-launch.png")

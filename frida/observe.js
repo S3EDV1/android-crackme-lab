@@ -76,11 +76,15 @@ function bootstrap() {
 // ---------------------------------------------------------------- stage 2
 
 function javaFacts() {
-  const facts = { available: Java.available, androidVersion: null, classCount: null, appClasses: [] };
+  const facts = { available: Java.available, androidVersion: null, classLoader: null, classCount: null, appClasses: [] };
   if (!Java.available) {
     return facts;
   }
   facts.androidVersion = safe(function () { return Java.androidVersion; }, null);
+  facts.classLoader = safe(function () {
+    const loader = Java.classFactory.loader;
+    return loader === null ? null : loader.toString();
+  }, 'unreadable');
   const classes = safe(function () { return Java.enumerateLoadedClassesSync(); }, []);
   facts.classCount = classes.length;
   facts.appClasses = classes.filter(function (name) {
@@ -150,6 +154,12 @@ function install() {
   // tracer creates, so the lab replaces the call and sets the flag it would
   // have set, which keeps CodeCheck.bar() working.
   const MainActivity = Java.use('sg.vantagepoint.uncrackable2.MainActivity');
+  const onCreate = MainActivity.onCreate.overload('android.os.Bundle');
+  onCreate.implementation = function (bundle) {
+    note('MainActivity.onCreate entered: hooks were installed before the app ran its checks');
+    return onCreate.call(this, bundle);
+  };
+
   const init = MainActivity.init.overload();
   init.implementation = function () {
     note('MainActivity.init() intercepted: native anti-debug not started');
@@ -204,6 +214,12 @@ function installWithRetry(attempt) {
 
 bootstrap();
 
+// Java.perform() queues the callback until the app's class loader exists, which
+// the bridge learns from ActivityThread.getPackageInfo. That call happens while
+// the app is starting up, so the process must be resumed for the hooks to
+// install: gating the resume on this callback would deadlock. The bridge
+// installs its getPackageInfo hook while the process is still suspended, so the
+// callback still runs before MainActivity.onCreate.
 if (!Java.available) {
   send_('error', { stage: 'java', message: 'Java.available is false: ART is not present in this process' });
 } else {
