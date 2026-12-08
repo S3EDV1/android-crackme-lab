@@ -178,13 +178,9 @@ function javaFacts() {
 
 // ---------------------------------------------------------------- native anti-debug
 
-function installAntiDebugHooks() {
+function installAntiDebugHooks(baseOverride) {
   if (nativeHooksInstalled) {
     return true;
-  }
-  const lib = libfoo();
-  if (lib === null) {
-    return false;
   }
   const layout = LAYOUT[Process.arch];
   if (layout === undefined) {
@@ -195,8 +191,15 @@ function installAntiDebugHooks() {
     });
     return true;
   }
+  let base = baseOverride || null;
+  if (base === null) {
+    const lib = libfoo();
+    if (lib === null) {
+      return false;
+    }
+    base = lib.base;
+  }
 
-  const base = lib.base;
   libfooBase = base;
   note('installing anti-debug hooks on libfoo.so at ' + base);
 
@@ -255,6 +258,24 @@ function installAntiDebugHooks() {
   return true;
 }
 
+// The library's load base, derived from a dlopen handle: dlsym gives the JNI
+// entry point, whose vaddr is the fixed offset in LAYOUT. This does not depend
+// on Frida's module list having caught up with the load yet.
+function baseFromHandle(handle) {
+  const layout = LAYOUT[Process.arch];
+  if (layout === undefined || handle === null || handle.isNull()) {
+    return null;
+  }
+  const dlsymAddress = Module.getGlobalExportByName('dlsym');
+  const dlsym = new NativeFunction(dlsymAddress, 'pointer', ['pointer', 'pointer']);
+  const symbol = Memory.allocUtf8String('Java_sg_vantagepoint_uncrackable2_MainActivity_init');
+  const initAddress = dlsym(handle, symbol);
+  if (initAddress.isNull()) {
+    return null;
+  }
+  return initAddress.sub(layout.init);
+}
+
 function watchLibraryLoad() {
   ['android_dlopen_ext', 'dlopen'].forEach(function (name) {
     const address = safe(function () { return Module.getGlobalExportByName(name); }, null);
@@ -265,10 +286,14 @@ function watchLibraryLoad() {
       onEnter: function (args) {
         this.path = safe(function () { return args[0].readCString(); }, null);
       },
-      onLeave: function () {
+      onLeave: function (retval) {
         if (this.path !== null && this.path.indexOf('libfoo.so') !== -1) {
           note('libfoo.so loaded through ' + name + ': ' + this.path);
-          safe(function () { installAntiDebugHooks(); }, false);
+          const base = safe(function () { return baseFromHandle(retval); }, null);
+          if (base !== null) {
+            note('libfoo.so base from dlsym: ' + base);
+          }
+          safe(function () { installAntiDebugHooks(base); }, false);
         }
       }
     });

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run the original OWASP UnCrackable Level 2 APK under Frida on the CI AVD.
 
-    python3 frida/test.py observe     # init() intercepted, agent sets the flag
-    python3 frida/test.py control     # anti-debug untouched, expect the app to die
+    python3 frida/test.py control     # anti-debug untouched: fork, tracer, watchdog
     python3 frida/test.py antidebug   # anti-debug runs, libfoo fork/waitpid adjusted
+    python3 frida/test.py observe     # init() intercepted, agent sets the flag
 
 The run is reported in stages so that a connected session is never mistaken for
 a working hook:
@@ -15,9 +15,9 @@ a working hook:
     [process]       pid set, ppid and TracerPid over time (who is tracing whom)
     [app check]     the app's own root, anti-debug and native check under hooks
 
-control and antidebug are the two halves of the same experiment and are expected
-to end differently; each run asserts its own expectation and exits non-zero if
-the expectation is not met. Everything is written to evidence/<mode>-*.txt|png.
+control and antidebug are the two halves of the same experiment and assert
+different things, so each run exits non-zero when its own expectation is not
+met. Everything lands in evidence/<mode>-*.txt|png.
 """
 from __future__ import annotations
 
@@ -44,20 +44,17 @@ SECRET_PLAIN = SECRET.replace("%s", " ")
 assert len(SECRET_PLAIN) == 23, f"secret must be 23 characters, got {len(SECRET_PLAIN)}"
 
 MODES = {
-    "observe": {
-        "bundle": "frida/observe.bundle.js",
-        "expect": "pass",
-        "what": "MainActivity.init() intercepted, the agent writes g_initialized",
-    },
     "control": {
         "bundle": "frida/control.bundle.js",
-        "expect": "kill",
         "what": "nothing about the anti-debug touched: init() runs its real fork/ptrace monitor",
     },
     "antidebug": {
         "bundle": "frida/antidebug.bundle.js",
-        "expect": "pass",
         "what": "init() runs untouched; libfoo.so fork/waitpid adjusted so the monitor sees a crashed child",
+    },
+    "observe": {
+        "bundle": "frida/observe.bundle.js",
+        "what": "MainActivity.init() intercepted, the agent writes g_initialized",
     },
 }
 
@@ -79,8 +76,9 @@ def record(message: str) -> None:
     LINES.append(message)
 
 
-def stage(name: str, ok: bool, detail: str = "") -> None:
+def stage(name: str, ok: bool, detail: str = "") -> bool:
     record(f"[{'PASS' if ok else 'FAIL'}] {name}: {detail}")
+    return ok
 
 
 def run(args: list[str], timeout: int = 60, check: bool = True) -> str:
@@ -177,23 +175,67 @@ def payload_of(kind: str) -> dict:
     return {}
 
 
-def probe_process(seconds: float) -> list[str]:
+def parse_proc(out: str) -> tuple[list[str], dict[str, str]]:
+    pids: list[str] = []
+    tracer: dict[str, str] = {}
+    for raw in out.splitlines():
+        line = raw.strip()
+        if line.startswith("pids="):
+            pids = line[len("pids="):].split()
+        elif line.startswith("tracer[") and "]=" in line:
+            pid = line[len("tracer["):line.index("]")]
+            tracer[pid] = line.split("]=", 1)[1].strip()
+    return pids, tracer
+
+
+def probe_process(seconds: float) -> dict:
     """Sample pid set, TracerPid and ps lines, recording every change."""
     started = time.time()
-    seen: list[str] = []
+    pids: list[str] = []
+    tracer: dict[str, str] = {}
+    gone = False
     last = None
     while time.time() - started < seconds:
         out = run(["adb", "shell", PROC_CMD], check=False)
         if out != last:
-            elapsed = time.time() - started
-            record(f"  [proc] t+{elapsed:.1f}s " + " ;; ".join(line for line in out.splitlines() if line.strip()))
-            seen.append(out)
+            record(f"  [proc] t+{time.time() - started:.1f}s " + " ;; ".join(l for l in out.splitlines() if l.strip()))
             last = out
-        if "pids=" in out and out.split("pids=")[1].splitlines()[0].strip() == "":
+        pids, tracer = parse_proc(out)
+        if not pids:
+            gone = True
             record(f"  [proc] the {PKG} process is gone at t+{time.time() - started:.1f}s")
             break
         time.sleep(0.5)
-    return seen
+    return {"pids": pids, "tracer": tracer, "gone": gone}
+
+
+def drive_ui(mode: str) -> tuple[bool, str, bool]:
+    """Screenshot the app, type the secret if the form is up, return (form, text, passed)."""
+    visible, nodes = dump_ui()
+    record("launch UI: " + visible)
+    screenshot(f"{mode}-launch.png")
+    form_visible = any(n.get("class") == "android.widget.EditText" for n in nodes)
+    if not form_visible:
+        return False, visible, False
+
+    edit = find_center(nodes, "android.widget.EditText")
+    record(f"typing {SECRET_PLAIN!r} ({len(SECRET_PLAIN)} chars)")
+    run(["adb", "shell", "input", "tap", str(edit[0]), str(edit[1])])
+    time.sleep(1)
+    run(["adb", "shell", "input", "text", SECRET])
+    time.sleep(1)
+    run(["adb", "shell", "input", "keyevent", "4"])
+    time.sleep(1)
+    _, nodes = dump_ui()
+    button = find_center(nodes, "android.widget.Button")
+    if not button:
+        return True, visible, False
+    run(["adb", "shell", "input", "tap", str(button[0]), str(button[1])])
+    time.sleep(2)
+    visible, _ = dump_ui()
+    record("validation UI: " + visible)
+    screenshot(f"{mode}-result.png")
+    return True, visible, ("Success" in visible and "correct secret" in visible)
 
 
 def cleanup() -> None:
@@ -209,7 +251,6 @@ def main(mode: str) -> int:
 
     record(f"== Frida runtime test: {mode} ==")
     record(f"mode: {cfg['what']}")
-    record(f"expectation: {cfg['expect']}")
     record("host frida-python: " + frida.__version__)
     record("agent bundle: " + str(bundle) + (" (" + str(bundle.stat().st_size) + " bytes)" if bundle.exists() else " MISSING"))
     if not bundle.exists():
@@ -293,59 +334,51 @@ def main(mode: str) -> int:
         stage("runtime data", False, f"bootstrap={'ok' if boot else 'missing'} java={java.get('available')} libfoo={'ok' if libfoo else 'missing'}")
 
     # ---------------------------------------------------------------- process
-    probe_process(25.0 if cfg["expect"] == "kill" else 8.0)
+    sample = probe_process(8.0)
+    pids = sample["pids"]
+    child = [p for p in pids if p != str(pid)]
+    tracer = sample["tracer"].get(str(pid))
 
-    # ---------------------------------------------------------------- app check
-    visible, nodes = dump_ui()
-    record("launch UI: " + visible)
-    screenshot(f"{mode}-launch.png")
-    form_visible = any(n.get("class") == "android.widget.EditText" for n in nodes)
-    killed = run(["adb", "shell", "pidof", PKG], check=False).strip() == ""
-
-    if cfg["expect"] == "kill":
-        # The control must show the anti-debug interfering: either the process is
-        # gone, or it never reaches the form. If the form shows up, the control
-        # proves nothing and the run fails.
-        if "Root detected" in visible or "Debugger detected" in visible:
-            ok = False
-            stage("control expectation", False, "a dialog fired instead of the anti-debug: " + visible)
-        elif killed:
-            stage("control expectation", True, "the app process is gone after init() ran the real monitor")
-        elif not form_visible:
-            stage("control expectation", True, "the app never reached its form: " + visible)
+    if mode == "control":
+        ok = stage(
+            "anti-debug forked and traced the app",
+            bool(child) and tracer == child[0],
+            f"pids={pids} TracerPid[{pid}]={tracer} forked child={child}",
+        ) and ok
+        form_visible, visible, passed = drive_ui(mode)
+        ok = stage(
+            "app reached its form with the anti-debug live",
+            form_visible,
+            visible + ("" if form_visible else f" (process gone={sample['gone']})"),
+        ) and ok
+        if form_visible:
+            record(f"  secret check under the live anti-debug: {'Success' if passed else 'no success dialog'}")
+        if child:
+            record(f"killing the monitor's child pid {child[0]}: that is the unexpected-death branch at libfoo.so+0x883/0x891")
+            run(["adb", "shell", "kill -9 " + child[0]], check=False)
+            after = probe_process(8.0)
+            ok = stage(
+                "the monitor's watchdog is armed",
+                after["gone"],
+                "the app died after its child was killed" if after["gone"]
+                else f"the app survived with pids={after['pids']}",
+            ) and ok
         else:
-            ok = False
-            stage("control expectation", False, "the app reached its form with the anti-debug untouched: " + visible)
+            ok = stage("the monitor's watchdog is armed", False, "no child process to kill") and ok
     else:
+        clean = (not child) and (tracer in (None, "0"))
+        ok = stage(
+            "no child process and no tracer",
+            clean,
+            f"pids={pids} TracerPid[{pid}]={tracer}",
+        ) and ok
+        form_visible, visible, passed = drive_ui(mode)
         if "Root detected" in visible or "Debugger detected" in visible:
-            ok = False
-            stage("app check", False, "the app's own check fired: " + visible)
+            ok = stage("app check", False, "the app's own check fired: " + visible) and ok
         elif not form_visible:
-            ok = False
-            stage("app check", False, "no input field: " + visible + f" (process gone={killed})")
+            ok = stage("app check", False, "no input field: " + visible + f" (process gone={sample['gone']})") and ok
         else:
-            edit = find_center(nodes, "android.widget.EditText")
-            record(f"typing {SECRET_PLAIN!r} ({len(SECRET_PLAIN)} chars)")
-            run(["adb", "shell", "input", "tap", str(edit[0]), str(edit[1])])
-            time.sleep(1)
-            run(["adb", "shell", "input", "text", SECRET])
-            time.sleep(1)
-            run(["adb", "shell", "input", "keyevent", "4"])
-            time.sleep(1)
-            _, nodes = dump_ui()
-            button = find_center(nodes, "android.widget.Button")
-            if not button:
-                ok = False
-                stage("app check", False, "Verify button not found")
-            else:
-                run(["adb", "shell", "input", "tap", str(button[0]), str(button[1])])
-                time.sleep(2)
-                visible, _ = dump_ui()
-                record("validation UI: " + visible)
-                screenshot(f"{mode}-result.png")
-                passed = "Success" in visible and "correct secret" in visible
-                ok = ok and passed
-                stage("app check", passed, visible)
+            ok = stage("app check", passed, visible) and ok
 
     if session:
         try:
