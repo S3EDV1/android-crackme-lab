@@ -103,6 +103,22 @@ adb shell am start -n owasp.mstg.uncrackable2/sg.vantagepoint.uncrackable2.MainA
 
 Then type any 23 characters and press the button.
 
+## Dynamic analysis with Frida
+
+`frida/` holds an instrumentation agent for the **original** APK: no repacking,
+hooks installed at runtime, then the app's own root, anti-debug and native
+secret checks observed while it runs. See [`frida/README.md`](frida/README.md)
+for what it hooks and why it has to be compiled first.
+
+```sh
+npm ci && npm run build      # frida-compile -> frida/observe.bundle.js
+python3 frida/test.py        # spawns the original APK under the agent
+```
+
+Frida 17 no longer ships the Java bridge inside GumJS, so the agent imports
+`frida-java-bridge` and is bundled with `frida-compile`. Loading `observe.js`
+directly fails with `ReferenceError: 'Java' is not defined`.
+
 ## Notes
 
 - The APK is re-signed, so the signature differs from OWASP's. Nothing in the app

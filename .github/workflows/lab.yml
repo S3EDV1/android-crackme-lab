@@ -115,6 +115,14 @@ jobs:
       - name: Frida tooling
         run: |
           set -euo pipefail
+          # Frida 17 dropped the Java bridge from GumJS, so the agent has to be
+          # compiled with the bridge bundled in (https://frida.re/docs/bridges/).
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+          npm run build
+          ls -l frida/observe.bundle.js
+          sha256sum frida/observe.bundle.js | tee evidence/agent-bundle.txt
           python3 -m pip install --user "frida==17.31.0" frida-tools
           export PATH="$HOME/.local/bin:$PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"

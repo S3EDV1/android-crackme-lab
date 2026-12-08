@@ -1,0 +1,8 @@
+node_modules/
+frida/observe.bundle.js
+out/
+work/
+evidence/
+apktool.jar
+*.keystore
+__pycache__/
