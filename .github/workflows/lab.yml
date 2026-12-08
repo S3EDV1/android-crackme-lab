@@ -141,7 +141,18 @@ jobs:
           arch: x86_64
           disable-linux-hw-accel: false
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: python3 drive.py && python3 frida/test.py
+          script: |
+            set +e
+            python3 drive.py
+            echo "drive.py exit=$?"
+            python3 frida/test.py control
+            control=$?
+            python3 frida/test.py antidebug
+            antidebug=$?
+            python3 frida/test.py observe
+            observe=$?
+            echo "control=$control antidebug=$antidebug observe=$observe"
+            [ "$control" -eq 0 ] && [ "$antidebug" -eq 0 ] && [ "$observe" -eq 0 ]
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Run the original OWASP UnCrackable Level 2 APK under Frida on the CI AVD.
 
+    python3 frida/test.py observe     # init() intercepted, agent sets the flag
+    python3 frida/test.py control     # anti-debug untouched, expect the app to die
+    python3 frida/test.py antidebug   # anti-debug runs, libfoo fork/waitpid adjusted
+
 The run is reported in stages so that a connected session is never mistaken for
 a working hook:
 
@@ -8,11 +12,12 @@ a working hook:
     [session]       frida attached to the spawned app process
     [script]        the agent loaded, imported the Java bridge, installed hooks
     [runtime data]  process/module/symbol/thread/class facts read off the device
+    [process]       pid set, ppid and TracerPid over time (who is tracing whom)
     [app check]     the app's own root, anti-debug and native check under hooks
 
-Every stage prints one PASS/FAIL line and the whole transcript is written to
-evidence/frida-runtime.txt, with the raw agent messages in
-evidence/frida-messages.json.
+control and antidebug are the two halves of the same experiment and are expected
+to end differently; each run asserts its own expectation and exits non-zero if
+the expectation is not met. Everything is written to evidence/<mode>-*.txt|png.
 """
 from __future__ import annotations
 
@@ -28,17 +33,39 @@ import frida
 
 PKG = "owasp.mstg.uncrackable2"
 APK = "out/original.apk"
-BUNDLE = Path("frida/observe.bundle.js")
 EVIDENCE = Path("evidence")
 EVIDENCE.mkdir(exist_ok=True)
-LOG = EVIDENCE / "frida-runtime.txt"
 
 # 23 characters, recovered statically in FINDINGS.md. `%s` is adb's escape for a
 # space in `input text`, so this types "Thanks for all the fish". The APK is not
 # modified; this is the value a user would type.
 SECRET = "Thanks%sfor%sall%sthe%sfish"
 SECRET_PLAIN = SECRET.replace("%s", " ")
-assert len(SECRET_PLAIN) == 23, f"secret must be 23 characters, got {len(SECRET_PLAIN)}: {SECRET_PLAIN!r}"
+assert len(SECRET_PLAIN) == 23, f"secret must be 23 characters, got {len(SECRET_PLAIN)}"
+
+MODES = {
+    "observe": {
+        "bundle": "frida/observe.bundle.js",
+        "expect": "pass",
+        "what": "MainActivity.init() intercepted, the agent writes g_initialized",
+    },
+    "control": {
+        "bundle": "frida/control.bundle.js",
+        "expect": "kill",
+        "what": "nothing about the anti-debug touched: init() runs its real fork/ptrace monitor",
+    },
+    "antidebug": {
+        "bundle": "frida/antidebug.bundle.js",
+        "expect": "pass",
+        "what": "init() runs untouched; libfoo.so fork/waitpid adjusted so the monitor sees a crashed child",
+    },
+}
+
+PROC_CMD = (
+    'p=$(pidof ' + PKG + '); echo "pids=$p"; '
+    'for i in $p; do echo "tracer[$i]=$(grep TracerPid /proc/$i/status 2>/dev/null | cut -f2)"; done; '
+    'ps -A -o PID,PPID,NAME | grep -i uncrackable | grep -v grep'
+)
 
 LINES: list[str] = []
 MESSAGES: list[dict] = []
@@ -120,8 +147,8 @@ def on_message(message: dict, data: bytes | None) -> None:
         record("  [agent] " + str(payload.get("message")))
     elif tag == "bootstrap":
         record(
-            "  [agent] bootstrap: pid={} arch={} frida={} runtime={} modules={} threads={}".format(
-                payload.get("pid"), payload.get("arch"), payload.get("fridaVersion"),
+            "  [agent] bootstrap: mode={} pid={} arch={} frida={} runtime={} modules={} threads={}".format(
+                payload.get("mode"), payload.get("pid"), payload.get("arch"), payload.get("fridaVersion"),
                 payload.get("scriptRuntime"), payload.get("moduleCount"), payload.get("threadCount"),
             )
         )
@@ -150,14 +177,43 @@ def payload_of(kind: str) -> dict:
     return {}
 
 
-def main() -> int:
+def probe_process(seconds: float) -> list[str]:
+    """Sample pid set, TracerPid and ps lines, recording every change."""
+    started = time.time()
+    seen: list[str] = []
+    last = None
+    while time.time() - started < seconds:
+        out = run(["adb", "shell", PROC_CMD], check=False)
+        if out != last:
+            elapsed = time.time() - started
+            record(f"  [proc] t+{elapsed:.1f}s " + " ;; ".join(line for line in out.splitlines() if line.strip()))
+            seen.append(out)
+            last = out
+        if "pids=" in out and out.split("pids=")[1].splitlines()[0].strip() == "":
+            record(f"  [proc] the {PKG} process is gone at t+{time.time() - started:.1f}s")
+            break
+        time.sleep(0.5)
+    return seen
+
+
+def cleanup() -> None:
+    run(["adb", "shell", "am", "force-stop", PKG], check=False)
+    run(["adb", "shell", "pkill -f " + PKG], check=False)
+    run(["adb", "uninstall", PKG], check=False)
+
+
+def main(mode: str) -> int:
+    cfg = MODES[mode]
+    bundle = Path(cfg["bundle"])
     ok = True
 
-    record("== Frida runtime test ==")
+    record(f"== Frida runtime test: {mode} ==")
+    record(f"mode: {cfg['what']}")
+    record(f"expectation: {cfg['expect']}")
     record("host frida-python: " + frida.__version__)
-    record("agent bundle: " + str(BUNDLE) + (" (" + str(BUNDLE.stat().st_size) + " bytes)" if BUNDLE.exists() else " MISSING"))
-    if not BUNDLE.exists():
-        stage("script", False, f"{BUNDLE} not built; run frida-compile (see frida/README)")
+    record("agent bundle: " + str(bundle) + (" (" + str(bundle.stat().st_size) + " bytes)" if bundle.exists() else " MISSING"))
+    if not bundle.exists():
+        stage("script", False, f"{bundle} not built; run npm run build")
         return 1
     if not Path(APK).exists():
         stage("app check", False, f"{APK} not built by the previous step")
@@ -166,18 +222,13 @@ def main() -> int:
     # ---------------------------------------------------------------- server
     run(["adb", "root"], check=False)
     run(["adb", "wait-for-device"], timeout=60)
-    abi = run(["adb", "shell", "getprop", "ro.product.cpu.abi"])
-    record("device ABI: " + abi)
-    pushed = run(["adb", "push", "/tmp/frida-server", "/data/local/tmp/frida-server"])
-    record("frida-server push: " + pushed)
+    record("device ABI: " + run(["adb", "shell", "getprop", "ro.product.cpu.abi"]))
+    record("frida-server push: " + run(["adb", "push", "/tmp/frida-server", "/data/local/tmp/frida-server"]))
     run(["adb", "shell", "chmod", "755", "/data/local/tmp/frida-server"])
     server_version = run(["adb", "shell", "/data/local/tmp/frida-server --version"], check=False)
-    run(["adb", "shell", "pkill", "-f", "frida-server"], check=False)
+    run(["adb", "shell", "pkill -f frida-server"], check=False)
     time.sleep(1)
-    run(
-        ["adb", "shell", "nohup /data/local/tmp/frida-server >/data/local/tmp/frida-server.log 2>&1 &"],
-        check=False,
-    )
+    run(["adb", "shell", "nohup /data/local/tmp/frida-server >/data/local/tmp/frida-server.log 2>&1 &"], check=False)
     time.sleep(3)
     server_pid = run(["adb", "shell", "pidof frida-server"], check=False)
     if server_version and server_pid:
@@ -188,10 +239,10 @@ def main() -> int:
         record("frida-server log: " + run(["adb", "shell", "cat", "/data/local/tmp/frida-server.log"], check=False)[:800])
 
     # ---------------------------------------------------------------- session
+    cleanup()
     device = frida.get_usb_device(timeout=30)
     processes = device.enumerate_processes()
     record(f"frida device: {device.name} (id={device.id}), sees {len(processes)} processes")
-    run(["adb", "uninstall", PKG], check=False)
     record("install original APK: " + run(["adb", "install", APK], timeout=120))
     run(["adb", "shell", "am", "force-stop", PKG], check=False)
     pid = device.spawn([PKG])
@@ -199,7 +250,7 @@ def main() -> int:
     stage("session", True, f"attached to spawned {PKG} pid={pid} on {device.name}")
 
     # ---------------------------------------------------------------- script
-    script = session.create_script(BUNDLE.read_text(encoding="utf-8"))
+    script = session.create_script(bundle.read_text(encoding="utf-8"))
     script.on("message", on_message)
     script.load()
     # The Java bridge can only hand the agent the app's class loader once the app
@@ -241,58 +292,82 @@ def main() -> int:
         ok = False
         stage("runtime data", False, f"bootstrap={'ok' if boot else 'missing'} java={java.get('available')} libfoo={'ok' if libfoo else 'missing'}")
 
+    # ---------------------------------------------------------------- process
+    probe_process(25.0 if cfg["expect"] == "kill" else 8.0)
+
     # ---------------------------------------------------------------- app check
-    record("the app has been running under the agent since the resume above")
-    time.sleep(4)
     visible, nodes = dump_ui()
     record("launch UI: " + visible)
-    screenshot("frida-launch.png")
-    if "Root detected" in visible or "Debugger detected" in visible:
-        ok = False
-        stage("app check", False, "the app's own check fired: " + visible)
-    elif not any(n.get("class") == "android.widget.EditText" for n in nodes):
-        ok = False
-        stage("app check", False, "no input field: " + visible)
-    else:
-        edit = find_center(nodes, "android.widget.EditText")
-        record(f"typing {SECRET_PLAIN!r} ({len(SECRET_PLAIN)} chars)")
-        run(["adb", "shell", "input", "tap", str(edit[0]), str(edit[1])])
-        time.sleep(1)
-        run(["adb", "shell", "input", "text", SECRET])
-        time.sleep(1)
-        run(["adb", "shell", "input", "keyevent", "4"])
-        time.sleep(1)
-        _, nodes = dump_ui()
-        button = find_center(nodes, "android.widget.Button")
-        if not button:
+    screenshot(f"{mode}-launch.png")
+    form_visible = any(n.get("class") == "android.widget.EditText" for n in nodes)
+    killed = run(["adb", "shell", "pidof", PKG], check=False).strip() == ""
+
+    if cfg["expect"] == "kill":
+        # The control must show the anti-debug interfering: either the process is
+        # gone, or it never reaches the form. If the form shows up, the control
+        # proves nothing and the run fails.
+        if "Root detected" in visible or "Debugger detected" in visible:
             ok = False
-            stage("app check", False, "Verify button not found")
+            stage("control expectation", False, "a dialog fired instead of the anti-debug: " + visible)
+        elif killed:
+            stage("control expectation", True, "the app process is gone after init() ran the real monitor")
+        elif not form_visible:
+            stage("control expectation", True, "the app never reached its form: " + visible)
         else:
-            run(["adb", "shell", "input", "tap", str(button[0]), str(button[1])])
-            time.sleep(2)
-            visible, _ = dump_ui()
-            record("validation UI: " + visible)
-            screenshot("frida-result.png")
-            passed = "Success" in visible and "correct secret" in visible
-            ok = ok and passed
-            stage("app check", passed, visible)
+            ok = False
+            stage("control expectation", False, "the app reached its form with the anti-debug untouched: " + visible)
+    else:
+        if "Root detected" in visible or "Debugger detected" in visible:
+            ok = False
+            stage("app check", False, "the app's own check fired: " + visible)
+        elif not form_visible:
+            ok = False
+            stage("app check", False, "no input field: " + visible + f" (process gone={killed})")
+        else:
+            edit = find_center(nodes, "android.widget.EditText")
+            record(f"typing {SECRET_PLAIN!r} ({len(SECRET_PLAIN)} chars)")
+            run(["adb", "shell", "input", "tap", str(edit[0]), str(edit[1])])
+            time.sleep(1)
+            run(["adb", "shell", "input", "text", SECRET])
+            time.sleep(1)
+            run(["adb", "shell", "input", "keyevent", "4"])
+            time.sleep(1)
+            _, nodes = dump_ui()
+            button = find_center(nodes, "android.widget.Button")
+            if not button:
+                ok = False
+                stage("app check", False, "Verify button not found")
+            else:
+                run(["adb", "shell", "input", "tap", str(button[0]), str(button[1])])
+                time.sleep(2)
+                visible, _ = dump_ui()
+                record("validation UI: " + visible)
+                screenshot(f"{mode}-result.png")
+                passed = "Success" in visible and "correct secret" in visible
+                ok = ok and passed
+                stage("app check", passed, visible)
 
     if session:
         try:
             session.detach()
         except Exception:
             pass
+    cleanup()
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
+    mode_arg = sys.argv[1] if len(sys.argv) > 1 else "observe"
+    if mode_arg not in MODES:
+        print(f"unknown mode {mode_arg!r}; use one of {', '.join(MODES)}", file=sys.stderr)
+        raise SystemExit(2)
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(mode_arg))
     except SystemExit:
         raise
     except Exception as exc:  # noqa: BLE001 - the log must survive any failure
         record(f"FRIDA TEST ERROR: {exc}")
         raise
     finally:
-        (EVIDENCE / "frida-messages.json").write_text(json.dumps(MESSAGES, indent=1)[:2_000_000], encoding="utf-8")
-        LOG.write_text("\n".join(LINES) + "\n", encoding="utf-8")
+        (EVIDENCE / f"{mode_arg}-messages.json").write_text(json.dumps(MESSAGES, indent=1)[:2_000_000], encoding="utf-8")
+        (EVIDENCE / f"{mode_arg}-runtime.txt").write_text("\n".join(LINES) + "\n", encoding="utf-8")

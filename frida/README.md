@@ -65,13 +65,22 @@ callback deadlocks the run, which is what happened in run
 ## Running it
 
 ```sh
-python3 drive.py          # builds/installs the patched build and its controls
-python3 frida/test.py     # spawns the ORIGINAL apk under the agent
+npm ci && npm run build     # builds observe.bundle.js, control.bundle.js, antidebug.bundle.js
+python3 drive.py            # builds/installs the patched build and its controls
+python3 frida/test.py control    # anti-debug untouched: expect the app to die
+python3 frida/test.py antidebug  # anti-debug runs, libfoo fork/waitpid adjusted
+python3 frida/test.py observe    # init() intercepted (the earlier lab behaviour)
 ```
 
-The test reports five separate stages (`frida-server`, `session`, `script`,
-`runtime data`, `app check`) and writes `evidence/frida-runtime.txt` plus
-`evidence/frida-messages.json`. It exits non-zero if any stage fails.
+All three spawn the **original** APK and share one agent (`agent.js`); the only
+difference is how `MainActivity.init()` and the native anti-debug are handled.
+`frida/ANTIDEBUG.md` explains the disassembly behind `control` and `antidebug`.
+
+Each run reports its stages (`frida-server`, `session`, `script`, `runtime
+data`, `process`, `app check`) and writes `evidence/<mode>-runtime.txt`,
+`evidence/<mode>-messages.json` and screenshots. `control` and `antidebug`
+assert opposite outcomes: the control fails the run if the app reaches its
+form, and the other two fail it if it does not.
 
 The CI emulator is x86_64, so the offsets used at runtime are the x86_64 ones.
 The arm64/arm offsets in `observe.js` are listed for completeness and are not

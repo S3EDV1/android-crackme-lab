@@ -1,5 +1,5 @@
 node_modules/
-frida/observe.bundle.js
+frida/*.bundle.js
 out/
 work/
 evidence/

@@ -4,7 +4,7 @@
   "private": true,
   "description": "Builds the Frida agent for the OWASP UnCrackable Level 2 lab. Frida 17 no longer bundles the Java bridge, so the agent is compiled with frida-compile and imports frida-java-bridge explicitly.",
   "scripts": {
-    "build": "frida-compile frida/observe.js -o frida/observe.bundle.js -c"
+    "build": "frida-compile frida/observe.js -o frida/observe.bundle.js -c && frida-compile frida/control.js -o frida/control.bundle.js -c && frida-compile frida/antidebug.js -o frida/antidebug.bundle.js -c"
   },
   "dependencies": {
     "frida-java-bridge": "7.1.0"
