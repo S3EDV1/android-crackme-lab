@@ -238,6 +238,20 @@ def drive_ui(mode: str) -> tuple[bool, str, bool]:
     return True, visible, ("Success" in visible and "correct secret" in visible)
 
 
+def grab_logcat(mode: str) -> None:
+    """Keep the device log lines that explain a death, if there was one."""
+    out = run(["adb", "logcat", "-d", "-v", "brief", "-t", "4000"], check=False)
+    keep = [
+        line for line in out.splitlines()
+        if "uncrackable" in line.lower() or "Fatal" in line or "DEBUG" in line
+        or "am_proc_died" in line or "am_crash" in line or "libc" in line
+    ]
+    (EVIDENCE / f"{mode}-logcat.txt").write_text("\n".join(keep) + "\n", encoding="utf-8")
+    for line in keep:
+        if "Fatal" in line or "am_proc_died" in line or "am_crash" in line:
+            record("  [logcat] " + line.strip())
+
+
 def cleanup() -> None:
     run(["adb", "shell", "am", "force-stop", PKG], check=False)
     run(["adb", "shell", "pkill -f " + PKG], check=False)
@@ -385,6 +399,7 @@ def main(mode: str) -> int:
             session.detach()
         except Exception:
             pass
+    grab_logcat(mode)
     cleanup()
     return 0 if ok else 1
 

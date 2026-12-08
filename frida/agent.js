@@ -55,6 +55,11 @@ const options = { mode: 'observe', interceptInit: true, antiDebug: false };
 let ready = false;
 let nativeHooksInstalled = false;
 let libfooBase = null;
+// Interceptor.replace keeps a pointer to these callbacks; without a JS reference
+// the GC can free them and the next call through the PLT stub jumps into freed
+// memory (that is what killed run 47984527008's antidebug mode 0.6s in).
+let forkReplacement = null;
+let waitpidReplacement = null;
 
 function send_(type, payload) {
   send(Object.assign({ type: type, mode: options.mode }, payload));
@@ -225,11 +230,12 @@ function installAntiDebugHooks(baseOverride) {
   // stub keeps this scoped to libfoo instead of changing fork for the whole
   // process (ART and Frida use it too).
   try {
-    Interceptor.replace(base.add(layout.forkPlt), new NativeCallback(function () {
+    forkReplacement = new NativeCallback(function () {
       note('fork() from libfoo.so+' + layout.forkCallSite.toString(16) + ' -> returning fake child pid ' +
         FAKE_CHILD_PID + ', so the child branch at +0x8de never runs and no process is created');
       return FAKE_CHILD_PID;
-    }, 'int', []));
+    }, 'int', []);
+    Interceptor.replace(base.add(layout.forkPlt), forkReplacement);
   } catch (error) {
     send_('error', { stage: 'anti-debug', message: 'fork@plt replace failed: ' + error });
   }
@@ -241,7 +247,7 @@ function installAntiDebugHooks(baseOverride) {
   try {
     const waitpidAddress = Module.getGlobalExportByName('waitpid');
     const realWaitpid = new NativeFunction(waitpidAddress, 'int', ['int', 'pointer', 'int']);
-    Interceptor.replace(base.add(layout.waitpidPlt), new NativeCallback(function (pid, statusPtr, flags) {
+    waitpidReplacement = new NativeCallback(function (pid, statusPtr, flags) {
       if (pid === FAKE_CHILD_PID && statusPtr !== null) {
         statusPtr.writeInt(FAKE_CHILD_STATUS);
         note('monitor waitpid(' + pid + ') at libfoo.so+' + layout.monitorWaitpid.toString(16) +
@@ -249,7 +255,8 @@ function installAntiDebugHooks(baseOverride) {
         return FAKE_CHILD_PID;
       }
       return realWaitpid(pid, statusPtr, flags);
-    }, 'int', ['int', 'pointer', 'int']));
+    }, 'int', ['int', 'pointer', 'int']);
+    Interceptor.replace(base.add(layout.waitpidPlt), waitpidReplacement);
   } catch (error) {
     send_('error', { stage: 'anti-debug', message: 'waitpid@plt replace failed: ' + error });
   }
