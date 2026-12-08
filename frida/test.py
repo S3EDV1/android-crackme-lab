@@ -226,13 +226,14 @@ def main() -> int:
     java = payload_of("java")
     libfoo = java.get("libfoo") or {}
     exports = libfoo.get("exports") or []
+    imports = libfoo.get("imports") or []
     if boot and java and java.get("available") and libfoo:
         stage(
             "runtime data",
             True,
-            "pid={} arch={} modules={} threads={} loader={} libfoo={} exports={} loadedClasses={} appClasses={}".format(
-                boot.get("pid"), boot.get("arch"), boot.get("moduleCount"), boot.get("threadCount"),
-                java.get("classLoader"), libfoo.get("base"), len(exports),
+            "pid={} arch={} modules={} threads={} loader={} libfoo={} symbols={} imports={} loadedClasses={} appClasses={}".format(
+                boot.get("pid"), boot.get("arch"), java.get("moduleCount"), boot.get("threadCount"),
+                java.get("classLoader"), libfoo.get("base"), len(exports), len(imports),
                 java.get("classCount"), len(java.get("appClasses") or []),
             ),
         )

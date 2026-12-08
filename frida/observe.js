@@ -43,6 +43,28 @@ function libfoo() {
   }, null);
 }
 
+// Frida 17 moved enumeration onto the Module object; keep the old form as a
+// fallback so the agent also runs on 16.x.
+function moduleExports(name) {
+  return safe(function () {
+    const module = Process.getModuleByName(name);
+    if (typeof module.enumerateExports === 'function') {
+      return module.enumerateExports();
+    }
+    return Module.enumerateExports(name);
+  }, []);
+}
+
+function moduleImports(name) {
+  return safe(function () {
+    const module = Process.getModuleByName(name);
+    if (typeof module.enumerateImports === 'function') {
+      return module.enumerateImports();
+    }
+    return Module.enumerateImports(name);
+  }, []);
+}
+
 // ---------------------------------------------------------------- stage 1
 
 function bootstrap() {
@@ -94,13 +116,15 @@ function javaFacts() {
       base: lib.base.toString(),
       size: lib.size,
       path: lib.path,
-      exports: safe(function () {
-        return Module.enumerateExports('libfoo.so').map(function (e) {
-          return { name: e.name, type: e.type, address: e.address.toString() };
-        });
-      }, [])
+      exports: moduleExports('libfoo.so').map(function (e) {
+        return { name: e.name, type: e.type, address: e.address.toString() };
+      }),
+      imports: moduleImports('libfoo.so').map(function (e) {
+        return { name: e.name, type: e.type, address: e.address === null ? null : e.address.toString() };
+      })
     };
   }
+  facts.moduleCount = Process.enumerateModules().length;
   const classes = safe(function () { return Java.enumerateLoadedClassesSync(); }, []);
   facts.classCount = classes.length;
   facts.appClasses = classes.filter(function (name) {
@@ -123,29 +147,34 @@ function setInitFlag() {
   note('g_initialized at libfoo.so+' + offset.toString(16) + ': ' + before + ' -> ' + after);
 }
 
-function hookStrncmp(attempt) {
-  // libfoo.so is loaded from MainActivity.onCreate, after this hook is installed,
-  // so the import is polled for instead of resolved once at install time.
-  const lib = libfoo();
-  let address = null;
-  if (lib !== null) {
-    const imports = safe(function () { return Module.enumerateImports('libfoo.so'); }, []);
-    for (const entry of imports) {
-      if (entry.name === 'strncmp' && entry.address !== null) {
-        address = entry.address;
-        break;
-      }
+function strncmpAddress() {
+  const global = safe(function () { return Module.getGlobalExportByName('strncmp'); }, null) ||
+    safe(function () { return Module.getExportByName(null, 'strncmp'); }, null);
+  if (global !== null) {
+    return { address: global, via: 'libc export' };
+  }
+  const imports = moduleImports('libfoo.so');
+  for (const entry of imports) {
+    if (entry.name === 'strncmp' && entry.address !== null) {
+      return { address: entry.address, via: 'libfoo.so import' };
     }
   }
-  if (address === null) {
-    if (attempt < 60) {
-      setTimeout(function () { hookStrncmp(attempt + 1); }, 200);
-      return;
-    }
-    note('libfoo.so strncmp import not resolvable after 12s; the native compare will not be observed');
+  return null;
+}
+
+function hookStrncmp() {
+  // libc's strncmp is the address libfoo.so's PLT resolves to, and libc is
+  // always loaded, so this can be attached before the app starts.
+  const target = strncmpAddress();
+  if (target === null) {
+    note('strncmp not resolvable; the native compare will not be observed');
     return;
   }
-  Interceptor.attach(address, {
+  const owner = safe(function () {
+    const module = Process.findModuleByAddress(target.address);
+    return module === null ? '?' : module.name;
+  }, '?');
+  Interceptor.attach(target.address, {
     onEnter: function (args) {
       const length = args[2].toInt32();
       this.length = length;
@@ -160,7 +189,7 @@ function hookStrncmp(attempt) {
       }
     }
   });
-  note('libfoo.so strncmp hooked at ' + address + ' (resolved ' + (attempt * 200) + 'ms after install)');
+  note('strncmp hooked at ' + target.address + ' in ' + owner + ' via ' + target.via);
 }
 
 function install() {
@@ -212,7 +241,7 @@ function install() {
     return result;
   };
 
-  hookStrncmp(0);
+  hookStrncmp();
   note('hooks installed');
 }
 
